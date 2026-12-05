@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+data_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ghostty-command-notes"
+commands_file="$data_dir/commands"
+
+mkdir -p "$data_dir"
+touch "$commands_file"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  command-notes add <command>
+  command-notes list
+  command-notes remove <number>
+  command-notes clear
+  command-notes panel
+EOF
+}
+
+list_commands() {
+    if [[ ! -s "$commands_file" ]]; then
+        printf 'No saved commands yet.\n'
+        return
+    fi
+
+    awk -F '\t' '{
+        printf "%2d. %s\n", NR, $1
+        if ($2 != "") printf "    %s\n", $2
+    }' "$commands_file"
+}
+
+remove_command() {
+    local number="${1:-}"
+    local total
+
+    if [[ ! "$number" =~ ^[0-9]+$ ]] || (( number < 1 )); then
+        printf 'Command number must be a positive integer.\n' >&2
+        return 1
+    fi
+
+    total=$(wc -l < "$commands_file")
+    if (( number > total )); then
+        printf 'No command exists at position %s.\n' "$number" >&2
+        return 1
+    fi
+
+    sed -i "${number}d" "$commands_file"
+}
+
+render_panel() {
+    clear
+    printf ' Ghostty Command Notes\n'
+    printf ' ---------------------\n\n'
+    list_commands
+    printf '\n[a]dd  [d]elete  [c]lear  [r]efresh  [q]uit\n> '
+}
+
+panel_loop() {
+    local action command number note
+
+    while true; do
+        render_panel
+        if ! read -r action; then
+            exit 0
+        fi
+
+        case "$action" in
+            a|add)
+                printf 'Command: '
+                read -r command
+                printf 'Note (optional): '
+                read -r note
+                [[ -n "$command" ]] && printf '%s\t%s\n' "$command" "$note" >> "$commands_file"
+                ;;
+            d|delete)
+                printf 'Number: '
+                read -r number
+                remove_command "$number" || true
+                sleep 1
+                ;;
+            c|clear)
+                : > "$commands_file"
+                ;;
+            r|refresh)
+                ;;
+            q|quit|exit)
+                exit 0
+                ;;
+        esac
+    done
+}
+
+case "${1:-}" in
+    add)
+        shift
+        if (( $# == 0 )); then
+            printf 'Provide a command to save.\n' >&2
+            exit 1
+        fi
+        printf '%s\n' "$*" >> "$commands_file"
+        ;;
+    list)
+        list_commands
+        ;;
+        ensure-panel)
+            if command -v hyprctl >/dev/null 2>&1 &&
+                hyprctl clients -j 2>/dev/null | grep -q '"title": "Command Notes"'; then
+                exit 0
+            fi
+            exec "$0" panel
+            ;;
+    remove)
+        remove_command "${2:-}"
+        ;;
+    clear)
+        : > "$commands_file"
+        ;;
+    panel)
+        if [[ "${COMMAND_NOTES_PANEL:-0}" != 1 ]]; then
+            if command -v hyprctl >/dev/null 2>&1 &&
+                hyprctl clients -j 2>/dev/null | grep -q '"title": "Command Notes"'; then
+                hyprctl dispatch 'hl.dsp.focus({ window = "title:Command Notes" })' >/dev/null
+                exit 0
+            fi
+            COMMAND_NOTES_PANEL=1 exec ghostty \
+                --title="Command Notes" \
+                --window-width=46 \
+                --window-height=14 \
+                --shell-integration-features=cursor,no-sudo,no-ssh-env,no-ssh-terminfo,path \
+                -e "$0" panel
+        fi
+        panel_loop
+        ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac
