@@ -25,31 +25,47 @@ list_commands() {
     fi
 
     awk -F '\t' '{
-        printf "%2d. %s\n", NR, $1
+        if ($0 ~ /^#/) {
+            printf "\n===== %s =====\n", substr($0, 3)
+            next
+        }
+        if (NF == 0) next
+        n++
+        printf "%2d. %s\n", n, $1
         if ($2 != "") printf "    %s\n", $2
     }' "$commands_file"
 }
 
 remove_command() {
     local number="${1:-}"
-    local total
+    local total line
 
     if [[ ! "$number" =~ ^[0-9]+$ ]] || (( number < 1 )); then
         printf 'Command number must be a positive integer.\n' >&2
         return 1
     fi
 
-    total=$(wc -l < "$commands_file")
+    total=$(awk '$0 !~ /^#/ && NF { n++ } END { print n + 0 }' "$commands_file")
     if (( number > total )); then
         printf 'No command exists at position %s.\n' "$number" >&2
         return 1
     fi
 
-    sed -i "${number}d" "$commands_file"
+    line=$(awk -v target="$number" '
+        $0 !~ /^#/ && NF {
+            n++
+            if (n == target) {
+                print NR
+                exit
+            }
+        }
+    ' "$commands_file")
+    sed -i "${line}d" "$commands_file"
 }
 
 render_panel() {
-    clear
+    # Clear the visible screen without erasing Ghostty's scrollback buffer.
+    printf '\033[H\033[2J'
     printf ' Ghostty Command Notes\n'
     printf ' ---------------------\n\n'
     list_commands
@@ -91,6 +107,55 @@ panel_loop() {
     done
 }
 
+launch_hyprland_panel() {
+    python3 - "$1" "$0" <<'PY'
+import fcntl
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+mode, script = sys.argv[1:]
+
+def hypr_json(command):
+    return json.loads(subprocess.check_output(["hyprctl", command, "-j"]))
+
+workspace = hypr_json("activeworkspace")
+workspace_id = workspace["id"]
+name = workspace["name"]
+selector = name if name.startswith("special:") or name.isdecimal() else "name:" + name
+lock_path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", os.environ["HOME"]), "command-notes.lock")
+
+def panel_address():
+    return next((c["address"] for c in hypr_json("clients")
+                 if c["title"] == "Command Notes" and c["workspace"]["id"] == workspace_id), None)
+
+with open(lock_path, "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    address = panel_address()
+    if address:
+        if mode == "panel":
+            subprocess.run(["hyprctl", "dispatch", 'hl.dsp.focus({ window = "address:' + address + '" })'], check=True)
+    else:
+        command = shlex.join([
+            "env", "COMMAND_NOTES_PANEL=1", "ghostty", "--title=Command Notes",
+            "--window-width=46", "--window-height=14", "--confirm-close-surface=false",
+            "--shell-integration-features=cursor,no-sudo,no-ssh-env,no-ssh-terminfo,path",
+            "-e", script, "panel",
+        ])
+        dispatch = 'hl.dsp.exec_cmd(' + json.dumps(command) + ', { workspace = ' + json.dumps(selector + " silent") + ' })'
+        subprocess.run(["hyprctl", "dispatch", dispatch], check=True)
+        for _ in range(50):
+            if panel_address():
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("Command Notes window did not appear on the requested workspace")
+PY
+}
+
 case "${1:-}" in
     add)
         shift
@@ -103,13 +168,13 @@ case "${1:-}" in
     list)
         list_commands
         ;;
-        ensure-panel)
-            if command -v hyprctl >/dev/null 2>&1 &&
-                hyprctl clients -j 2>/dev/null | grep -q '"title": "Command Notes"'; then
-                exit 0
-            fi
-            exec "$0" panel
-            ;;
+    ensure-panel)
+        if command -v hyprctl >/dev/null 2>&1 && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+            launch_hyprland_panel ensure-panel
+            exit $?
+        fi
+        exec "$0" panel
+        ;;
     remove)
         remove_command "${2:-}"
         ;;
@@ -118,15 +183,15 @@ case "${1:-}" in
         ;;
     panel)
         if [[ "${COMMAND_NOTES_PANEL:-0}" != 1 ]]; then
-            if command -v hyprctl >/dev/null 2>&1 &&
-                hyprctl clients -j 2>/dev/null | grep -q '"title": "Command Notes"'; then
-                hyprctl dispatch 'hl.dsp.focus({ window = "title:Command Notes" })' >/dev/null
-                exit 0
+            if command -v hyprctl >/dev/null 2>&1 && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+                launch_hyprland_panel panel
+                exit $?
             fi
             COMMAND_NOTES_PANEL=1 exec ghostty \
                 --title="Command Notes" \
                 --window-width=46 \
                 --window-height=14 \
+                --confirm-close-surface=false \
                 --shell-integration-features=cursor,no-sudo,no-ssh-env,no-ssh-terminfo,path \
                 -e "$0" panel
         fi
